@@ -3,11 +3,35 @@
 Leakage-aware, resource-controlled research on lightweight intrusion detection with
 explicit uncertainty handling under campaign and unseen-attack shift.
 
-The repository now contains two related systems:
+## Local React + Tailwind demonstration
 
-1. the primary classical-ML research pipeline for network intrusion detection; and
-2. the preserved legacy FedShield federated-learning simulator, retained for provenance
-   but not used to support the current benchmarks.
+
+The frontend is isolated in `ui/`: actual saved-model replay, raw-feature CSV
+inference, domain diagnostics, read-only recovery evidence, and an experiment/figure
+library. It does not capture or block traffic or activate deployed recovered models.
+The supplied bioluminescent fluid background uses the teal/ink palette. A persistent
+topbar light/dark control smoothly transitions the interface and fluid colors.
+Reduced motion and WebGL initialization failures use a static fallback. Run
+`npm test` inside `ui/` for theme-helper checks.
+Light mode is the default unless you explicitly save a dark preference. Select
+**Motion: on** in the topbar to enable the fluid even when reduced motion is
+requested; System respects that accessibility setting, while Off stops animation.
+The home page separately links to a presenter-paced start-to-finish demonstration
+that trains candidates in memory, validates them, locks a decision, then reveals
+untouched audit. It does not overwrite saved results or source artifacts. Local
+compute checks took about 3.6 seconds per direction; allow 8–12 minutes to explain.
+
+Build with `npm ci` and `npm run build` inside `ui/`. From the repository root,
+run `.\.venv\Scripts\python.exe -m src.demo.server` and open http://127.0.0.1:8765.
+Existing local datasets/artifacts are required; a fresh Git clone does not include
+them. The saved demo guards remain historical 512-flow artifacts, not the later
+256-flow sensitivity protocol. No console output modifies the research ledger.
+
+
+The repository contains two related systems:
+
+1. the primary classical-ML research pipeline for shift-aware IoT intrusion detection; and
+2. the preserved legacy FedShield federated-learning simulator, retained for provenance.
 
 ## Main finding
 
@@ -218,3 +242,9 @@ Run quality gates:
   itself is not claimed as novel. The extended contribution is a validation-gated,
   fixed-budget recovery comparison that also reports unsafe resumption and source-domain
   forgetting rather than assuming that adaptation restores trustworthy operation.
+
+## Reproducibility & Architecture
+
+The codebase separates feature extraction, data preparation, lightweight model training,
+calibration, drift detection, and interactive demonstration into distinct, modular components.
+All reported baseline metrics and tables can be reproduced deterministically via the experiments runner.
