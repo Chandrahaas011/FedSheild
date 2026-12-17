@@ -17,6 +17,7 @@ from experiments.safe_resumption_common import (
     allocate_recovery_roles,
     attach_review_label_noise,
     choose_resumption_action,
+    confirm_resumption_action,
     gate_passes,
     nested_balanced_review,
     uncertainty_aware_gate_passes,
@@ -94,75 +95,26 @@ def _diagnosis(
     }
 
 
-def _evaluate_action(
-    action: str,
-    label_budget: int,
-    model,
-    X_validation,
-    y_validation,
-    X_audit,
-    y_audit,
-    X_source_validation,
-    y_source_validation,
-    criteria,
-    artifact_path: Path,
-    training_seconds: float,
-    gate_mode: str = "point",
-    X_shadow_validation=None,
-    y_shadow_validation=None,
-) -> dict:
-    efficiency = benchmark_model(model, X_audit, artifact_path)
-    validation_metrics = binary_metrics(y_validation, model.predict_proba(X_validation)[:, 1])
-    audit_metrics = binary_metrics(y_audit, model.predict_proba(X_audit)[:, 1])
-    source_retention = binary_metrics(
-        y_source_validation, model.predict_proba(X_source_validation)[:, 1]
-    )
-    shadow_metrics = None
-    if gate_mode == "wilson_fpr_upper_95":
-        passed, validation_fpr_upper = uncertainty_aware_gate_passes(
-            validation_metrics, efficiency, criteria
-        )
-        audit_passed, audit_fpr_upper = uncertainty_aware_gate_passes(
-            audit_metrics, efficiency, criteria
-        )
-    elif gate_mode == "point":
-        passed = gate_passes(validation_metrics, efficiency, criteria)
-        audit_passed = gate_passes(audit_metrics, efficiency, criteria)
-        validation_fpr_upper = None
-        audit_fpr_upper = None
+def _evaluate_gate(model, X, y, efficiency, criteria, mode):
+    metrics = binary_metrics(y, model.predict_proba(X)[:, 1])
+    if mode == "wilson_fpr_upper_95":
+        passed, fpr_upper = uncertainty_aware_gate_passes(metrics, efficiency, criteria)
+    elif mode == "point":
+        passed, fpr_upper = gate_passes(metrics, efficiency, criteria), None
     else:
-        raise ValueError(f"Unsupported recovery gate_mode: {gate_mode}")
-    shadow_passed = None
-    shadow_fpr_upper = None
-    if X_shadow_validation is not None:
-        shadow_metrics = binary_metrics(
-            y_shadow_validation,
-            model.predict_proba(X_shadow_validation)[:, 1],
-        )
-        if gate_mode == "wilson_fpr_upper_95":
-            shadow_passed, shadow_fpr_upper = uncertainty_aware_gate_passes(
-                shadow_metrics, efficiency, criteria
-            )
-        else:
-            shadow_passed = gate_passes(shadow_metrics, efficiency, criteria)
-        passed = bool(passed and shadow_passed)
+        raise ValueError(f"Unsupported recovery gate_mode: {mode}")
+    return metrics, passed, fpr_upper
+
+
+def _policy_summary(selected, selection_basis):
     return {
-        "action": action,
-        "label_budget": int(label_budget),
-        "training_seconds": float(training_seconds),
-        "validation_metrics": validation_metrics,
-        "final_audit_metrics": audit_metrics,
-        "source_retention_metrics": source_retention,
-        "efficiency": efficiency,
-        "gate_passed": passed,
-        "final_audit_passed": audit_passed,
-        "unsafe_resumption": bool(passed and not audit_passed),
-        "gate_mode": gate_mode,
-        "validation_fpr_wilson_upper_95": validation_fpr_upper,
-        "final_audit_fpr_wilson_upper_95": audit_fpr_upper,
-        "shadow_validation_metrics": shadow_metrics,
-        "shadow_validation_passed": shadow_passed,
-        "shadow_validation_fpr_wilson_upper_95": shadow_fpr_upper,
+        "decision": "SAFE_TO_RESUME" if selected is not None else "RECALIBRATION_REQUIRED",
+        "action": selected["action"] if selected is not None else None,
+        "label_budget": selected["label_budget"] if selected is not None else None,
+        "gate_passed": selected is not None,
+        "final_audit_passed": selected["final_audit_passed"] if selected is not None else None,
+        "unsafe_resumption": selected is not None and not selected["final_audit_passed"],
+        "selection_basis": selection_basis,
     }
 
 
@@ -176,6 +128,11 @@ def run(config: dict, source: str, target: str, seed: int, force: bool = False) 
     recovery = config["recovery"]
     criteria = recovery["gate"]
     gate_mode = recovery.get("gate_mode", "point")
+    shadow_policy = recovery.get("shadow_policy", "screen_all")
+    if shadow_policy not in {"screen_all", "nominated"}:
+        raise ValueError(f"Unsupported recovery shadow_policy: {shadow_policy}")
+    if shadow_policy == "nominated" and not recovery.get("shadow_validation_rows"):
+        raise ValueError("Nominated shadow policy requires a shadow-validation partition")
     metadata = json.loads(Path(config["metadata_path"]).read_text(encoding="utf-8"))
     feature_names = metadata["common_feature_columns"]
 
@@ -192,13 +149,7 @@ def run(config: dict, source: str, target: str, seed: int, force: bool = False) 
     X_source_train, y_source_train = _arrays(parts["train"], feature_names)
     X_source_validation, y_source_validation = _arrays(parts["validation"], feature_names)
     X_target_validation, y_target_validation = _arrays(target_roles["validation"], feature_names)
-    X_target_audit, y_target_audit = _arrays(target_roles["audit"], feature_names)
-    if "shadow_validation" in target_roles:
-        X_shadow_validation, y_shadow_validation = _arrays(
-            target_roles["shadow_validation"], feature_names
-        )
-    else:
-        X_shadow_validation = y_shadow_validation = None
+    has_shadow = "shadow_validation" in target_roles
     load_seconds = time.perf_counter() - load_start
 
     source_start = time.perf_counter()
@@ -206,25 +157,33 @@ def run(config: dict, source: str, target: str, seed: int, force: bool = False) 
     source_model.fit(X_source_train, y_source_train)
     source_training_seconds = time.perf_counter() - source_start
     artifact_dir = Path(config["artifact_dir"])
-    actions = [
-        _evaluate_action(
-            "no_adaptation",
-            0,
-            source_model,
-            X_target_validation,
-            y_target_validation,
-            X_target_audit,
-            y_target_audit,
-            X_source_validation,
-            y_source_validation,
-            criteria,
-            artifact_dir / f"{experiment_id}_no_adaptation.joblib",
-            source_training_seconds,
-            gate_mode,
-            X_shadow_validation,
-            y_shadow_validation,
+    actions = []
+    models = {}
+
+    def record_candidate(action, budget, model, duration):
+        artifact_path = artifact_dir / f"{experiment_id}_{action}_{budget}.joblib"
+        if action == "no_adaptation":
+            artifact_path = artifact_dir / f"{experiment_id}_no_adaptation.joblib"
+        efficiency = benchmark_model(model, X_target_validation, artifact_path)
+        metrics, passed, upper = _evaluate_gate(
+            model, X_target_validation, y_target_validation, efficiency, criteria, gate_mode
         )
-    ]
+        actions.append({
+            "action": action,
+            "label_budget": budget,
+            "training_seconds": duration,
+            "validation_metrics": metrics,
+            "efficiency": efficiency,
+            "selection_validation_passed": passed,
+            "validation_fpr_wilson_upper_95": upper,
+            "shadow_validation_metrics": None,
+            "shadow_validation_passed": None,
+            "shadow_validation_fpr_wilson_upper_95": None,
+            "gate_mode": gate_mode,
+        })
+        models[action, budget] = model
+
+    record_candidate("no_adaptation", 0, source_model, source_training_seconds)
 
     review_noise_rate = float(recovery.get("review_label_noise_rate", 0.0))
     configured_by_class = recovery.get("review_label_noise_by_class")
@@ -243,103 +202,112 @@ def run(config: dict, source: str, target: str, seed: int, force: bool = False) 
         start = time.perf_counter()
         recalibrated = ProbabilityRecalibrator(source_model, seed).fit(X_review, y_review)
         duration = time.perf_counter() - start
-        actions.append(
-            _evaluate_action(
-                "recalibration",
-                int(budget),
-                recalibrated,
-                X_target_validation,
-                y_target_validation,
-                X_target_audit,
-                y_target_audit,
-                X_source_validation,
-                y_source_validation,
-                criteria,
-                artifact_dir / f"{experiment_id}_recalibration_{budget}.joblib",
-                duration,
-                gate_mode,
-                X_shadow_validation,
-                y_shadow_validation,
-            )
-        )
+        record_candidate("recalibration", int(budget), recalibrated, duration)
 
         for specification in recovery.get("additional_retraining_models", []):
-            action_name = specification["action"]
             start = time.perf_counter()
             robust_model = build_lightweight_model(
                 specification["model"], seed + int(budget) + 17003
             )
             robust_model.fit(X_review, y_review)
-            duration = time.perf_counter() - start
-            actions.append(
-                _evaluate_action(
-                    action_name,
-                    int(budget),
-                    robust_model,
-                    X_target_validation,
-                    y_target_validation,
-                    X_target_audit,
-                    y_target_audit,
-                    X_source_validation,
-                    y_source_validation,
-                    criteria,
-                    artifact_dir / f"{experiment_id}_{action_name}_{budget}.joblib",
-                    duration,
-                    gate_mode,
-                    X_shadow_validation,
-                    y_shadow_validation,
-                )
+            record_candidate(
+                specification["action"], int(budget), robust_model, time.perf_counter() - start
             )
 
         start = time.perf_counter()
         retrained = build_lightweight_model("decision_tree", seed + int(budget))
         retrained.fit(X_review, y_review)
-        duration = time.perf_counter() - start
-        actions.append(
-            _evaluate_action(
-                "compact_retraining",
-                int(budget),
-                retrained,
-                X_target_validation,
-                y_target_validation,
-                X_target_audit,
-                y_target_audit,
-                X_source_validation,
-                y_source_validation,
-                criteria,
-                artifact_dir / f"{experiment_id}_compact_retraining_{budget}.joblib",
-                duration,
-                gate_mode,
-                X_shadow_validation,
-                y_shadow_validation,
+        record_candidate("compact_retraining", int(budget), retrained, time.perf_counter() - start)
+
+    nominee = choose_resumption_action(actions, pass_key="selection_validation_passed")
+    selected_by_policy = {"selection_only": nominee}
+
+    if has_shadow:
+        X_shadow_validation, y_shadow_validation = _arrays(
+            target_roles["shadow_validation"], feature_names
+        )
+        def evaluate_shadow(candidate):
+            model = models[candidate["action"], candidate["label_budget"]]
+            metrics, passed, upper = _evaluate_gate(
+                model, X_shadow_validation, y_shadow_validation,
+                candidate["efficiency"], criteria, gate_mode,
             )
+            candidate.update(
+                shadow_validation_metrics=metrics,
+                shadow_validation_passed=passed,
+                shadow_validation_fpr_wilson_upper_95=upper,
+            )
+            return passed
+
+        # Confirm and freeze the single-candidate decision before the comparison
+        # branch screens any other model on shadow validation.
+        selected_by_policy["nominated"] = confirm_resumption_action(nominee, evaluate_shadow)
+        for candidate in actions:
+            if candidate is not nominee:
+                evaluate_shadow(candidate)
+            candidate["gate_passed"] = (
+                candidate["selection_validation_passed"] and candidate["shadow_validation_passed"]
+            )
+        selected_by_policy["screen_all"] = choose_resumption_action(actions)
+    else:
+        for candidate in actions:
+            candidate["gate_passed"] = candidate["selection_validation_passed"]
+
+    if recovery.get("compare_pooled_validation"):
+        if not has_shadow:
+            raise ValueError("Pooled validation requires both validation partitions")
+        X_pooled = np.concatenate((X_target_validation, X_shadow_validation))
+        y_pooled = np.concatenate((y_target_validation, y_shadow_validation))
+        ranked = []
+        for candidate in actions:
+            model = models[candidate["action"], candidate["label_budget"]]
+            metrics, passed, upper = _evaluate_gate(
+                model, X_pooled, y_pooled, candidate["efficiency"], criteria, gate_mode
+            )
+            candidate.update(pooled_metrics=metrics, pooled_passed=passed, pooled_fpr_upper=upper)
+            if passed:
+                ranked.append(dict(candidate, validation_metrics=metrics))
+        winner = choose_resumption_action(ranked, pass_key="pooled_passed")
+        selected_by_policy["pooled"] = next(
+            (a for a in actions if winner is not None and
+             (a["action"], a["label_budget"]) == (winner["action"], winner["label_budget"])), None
         )
 
-    selected = choose_resumption_action(actions)
-    selected_summary = (
-        {
-            "decision": "SAFE_TO_RESUME",
-            "action": selected["action"],
-            "label_budget": selected["label_budget"],
-            "gate_passed": True,
-            "final_audit_passed": selected["final_audit_passed"],
-            "unsafe_resumption": selected["unsafe_resumption"],
-            "selection_basis": (
-                "minimum label budget, then serialized size, then validation macro-F1; "
-                "all configured validation gates required; final audit excluded"
+    primary_policy = shadow_policy if has_shadow else "selection_only"
+    selected = selected_by_policy[primary_policy]
+    if shadow_policy == "nominated":
+        for candidate in actions:
+            candidate["gate_passed"] = candidate is selected
+
+    # Only now transform and predict on final audit. The gate's resource values
+    # were measured on selection validation and shared by the three policies.
+    X_target_audit, y_target_audit = _arrays(target_roles["audit"], feature_names)
+    for candidate in actions:
+        model = models[candidate["action"], candidate["label_budget"]]
+        metrics, passed, upper = _evaluate_gate(
+            model, X_target_audit, y_target_audit, candidate["efficiency"], criteria, gate_mode
+        )
+        candidate.update(
+            final_audit_metrics=metrics,
+            final_audit_passed=passed,
+            final_audit_fpr_wilson_upper_95=upper,
+            unsafe_resumption=candidate["gate_passed"] and not passed,
+            source_retention_metrics=binary_metrics(
+                y_source_validation, model.predict_proba(X_source_validation)[:, 1]
             ),
-        }
-        if selected is not None
-        else {
-            "decision": "RECALIBRATION_REQUIRED",
-            "action": None,
-            "label_budget": None,
-            "gate_passed": False,
-            "final_audit_passed": None,
-            "unsafe_resumption": False,
-            "selection_basis": "no action met all frozen validation and resource criteria",
-        }
-    )
+        )
+
+    selection_rules = {
+        "pooled": "rank using the gate and macro-F1 on the union of selection and shadow",
+        "selection_only": "rank candidates passing selection validation",
+        "nominated": "nominate on selection validation, then confirm once on shadow",
+        "screen_all": "rank candidates passing both selection and shadow validation",
+    }
+    policy_comparison = {
+        key: _policy_summary(candidate, selection_rules[key])
+        for key, candidate in selected_by_policy.items()
+    }
+    selected_summary = policy_comparison[primary_policy]
     diagnosis = _diagnosis(
         X_source_train,
         X_source_validation,
@@ -393,7 +361,9 @@ def run(config: dict, source: str, target: str, seed: int, force: bool = False) 
                 "independent second resumption gate only; final audit excluded"
                 if "shadow_validation" in target_roles else None
             ),
-            "final_audit_usage": "reporting only; excluded from action and budget selection",
+            "final_audit_usage": "prediction and reporting after the policies are fixed",
+            "resource_measurement_role": "target selection validation",
+            "shadow_policy": shadow_policy if has_shadow else None,
             "gate_mode": gate_mode,
             "review_label_noise_rate": review_noise_rate,
             "review_label_noise_by_class": review_noise_by_class,
@@ -426,6 +396,11 @@ def run(config: dict, source: str, target: str, seed: int, force: bool = False) 
             "label_budgets": [int(value) for value in recovery["label_budgets"]],
             "actions": actions,
             "selected_policy": selected_summary,
+            "policy_comparison": policy_comparison,
+            "selection_nominee": (
+                {"action": nominee["action"], "label_budget": nominee["label_budget"]}
+                if nominee is not None else None
+            ),
             "diagnosis": diagnosis,
         },
         "notes": [

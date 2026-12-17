@@ -15,7 +15,13 @@ from threadpoolctl import threadpool_limits
 from experiments.domain_shift_common import label_blind_source_roles
 from experiments.run_cross_netflow import signed_log1p
 from experiments.run_domain_shift_validation import load_label_blind_partitions
-from experiments.safe_resumption_common import allocate_recovery_roles, nested_balanced_review, choose_resumption_action, uncertainty_aware_gate_passes
+from experiments.safe_resumption_common import (
+    allocate_recovery_roles,
+    choose_resumption_action,
+    confirm_resumption_action,
+    nested_balanced_review,
+    uncertainty_aware_gate_passes,
+)
 from src.evaluation.abstention import fit_conformal_thresholds
 from src.evaluation.research_metrics import binary_metrics
 from src.models.abstention import AbstainingClassifier
@@ -24,7 +30,7 @@ from src.models.lightweight import build_lightweight_model
 from src.models.recovery import ProbabilityRecalibrator
 
 STAGES = ["Prepare disjoint data", "Train source and classify", "Detect changed domain",
-          "Reveal review labels", "Train recovery candidates", "Validate independently",
+          "Reveal review labels", "Train recovery candidates", "Nominate and confirm",
           "Lock resumption decision", "Reveal untouched audit"]
 
 
@@ -173,26 +179,37 @@ class LifecycleDemo:
 
     def stage_5(self, s):
         X,y = arrays(s["roles"]["validation"],s["features"])
-        Z,zy = arrays(s["roles"]["shadow_validation"],s["features"])
         criteria = s["config"]["recovery"]["gate"]
-        actions=[]
+        actions = []
         for c in s["candidates"]:
-            model=c["model"]
-            efficiency=measure(model,X)
-            vm=binary_metrics(y,model.predict_proba(X)[:,1])
-            sm=binary_metrics(zy,model.predict_proba(Z)[:,1])
-            vp,vu=uncertainty_aware_gate_passes(vm,efficiency,criteria)
-            sp,su=uncertainty_aware_gate_passes(sm,efficiency,criteria)
+            model = c["model"]
+            efficiency = measure(model, X)
+            metrics = binary_metrics(y, model.predict_proba(X)[:, 1])
+            passed, upper = uncertainty_aware_gate_passes(metrics, efficiency, criteria)
             actions.append(dict(action=c["action"],label_budget=c["label_budget"],
-                validation_metrics=vm,shadow_metrics=sm,efficiency=efficiency,
-                validation_passed=vp,shadow_passed=sp,gate_passed=bool(vp and sp),
-                validationFprUpper=vu,shadowFprUpper=su))
-        s["actions"]=actions
+                validation_metrics=metrics,shadow_metrics=None,efficiency=efficiency,
+                validation_passed=passed,shadow_passed=None,gate_passed=False,
+                validationFprUpper=upper,shadowFprUpper=None))
+        nominee = choose_resumption_action(actions, pass_key="validation_passed")
+
+        def evaluate_shadow(candidate):
+            Z, zy = arrays(s["roles"]["shadow_validation"], s["features"])
+            model = next(c["model"] for c in s["candidates"]
+                         if (c["action"], c["label_budget"]) ==
+                         (candidate["action"], candidate["label_budget"]))
+            metrics = binary_metrics(zy, model.predict_proba(Z)[:, 1])
+            passed, upper = uncertainty_aware_gate_passes(metrics, candidate["efficiency"], criteria)
+            candidate.update(shadow_metrics=metrics, shadow_passed=passed,
+                             shadowFprUpper=upper, gate_passed=passed)
+            return passed
+
+        s["confirmed"] = confirm_resumption_action(nominee, evaluate_shadow)
         return dict(actions=actions, criteria=criteria, audit="Still sealed",
-                    measurement="Compressed in-memory joblib bytes; 40 warm single-row timings on selection validation, one CPU thread. Demo check, not paper benchmark.")
+                    note="Selection validation nominates one candidate. A shadow veto keeps classification withheld.",
+                    measurement="Compressed in-memory joblib bytes; 40 warm single-row timings on selection validation, one CPU thread.")
 
     def stage_6(self, s):
-        selected=choose_resumption_action(s["actions"])
+        selected = s["confirmed"]
         s["selected"]=selected
         s["decisionLocked"]=True
         if selected is None:

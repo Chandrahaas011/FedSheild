@@ -1,4 +1,5 @@
 from pathlib import Path
+import json
 
 import joblib
 import numpy as np
@@ -186,3 +187,79 @@ def test_class_conditional_review_noise_flips_only_requested_clean_class():
     assert not noisy.loc[malicious, "review_label_corrupted"].any()
     assert (noisy.loc[benign & noisy["review_label_corrupted"], "recovery_training_label"] == 1).all()
     assert (noisy.loc[malicious, "recovery_training_label"] == 1).all()
+
+
+def test_shadow_veto_never_checks_the_runner_up():
+    from experiments.safe_resumption_common import confirm_resumption_action
+
+    calls = []
+    nominee = {"action": "compact_retraining", "label_budget": 500}
+
+    def veto(candidate):
+        calls.append(candidate)
+        return False
+
+    assert confirm_resumption_action(nominee, veto) is None
+    assert confirm_resumption_action(None, veto) is None
+    assert calls == [nominee]
+    assert confirm_resumption_action(nominee, lambda _: True) is nominee
+
+
+def test_runner_benchmarks_selection_and_opens_audit_after_decisions(tmp_path, monkeypatch):
+    from experiments import run_safe_resumption as runner
+
+    def frame(offset):
+        return pd.DataFrame({"x": np.arange(offset, offset + 8), "binary_label": [0, 1] * 4})
+
+    roles = dict(review=frame(16), validation=frame(24), shadow_validation=frame(32), audit=frame(40))
+    parts = dict(train=frame(0), validation=frame(8), target=roles["review"])
+    metadata = tmp_path / "metadata.json"
+    metadata.write_text(json.dumps({
+        "common_feature_columns": ["x"],
+        "datasets": {key: {"archive_sha256": key} for key in ("source", "target")},
+    }))
+    events = []
+
+    class Model:
+        def fit(self, X, y):
+            return self
+
+        def predict_proba(self, X):
+            p = np.where(np.rint(np.expm1(X[:, 0])).astype(int) % 2, 0.95, 0.05)
+            return np.column_stack((1 - p, p))
+
+    def arrays(data, names):
+        events.append("open audit" if data is roles["audit"] else "open another role")
+        return real_arrays(data, names)
+
+    def benchmark(model, X, path):
+        assert np.array_equal(X, real_arrays(roles["validation"], ["x"])[0])
+        events.append("benchmark selection")
+        return {"serialized_model_bytes": 64, "single_record_latency_ms_p95": 0.05}
+
+    def choose(actions, **kwargs):
+        events.append("select")
+        return choose_resumption_action(actions, **kwargs)
+
+    real_arrays = runner._arrays
+    monkeypatch.setattr(runner, "_arrays", arrays)
+    monkeypatch.setattr(runner, "benchmark_model", benchmark)
+    monkeypatch.setattr(runner, "choose_resumption_action", choose)
+    monkeypatch.setattr(runner, "load_label_blind_partitions", lambda *args: (parts, 0))
+    monkeypatch.setattr(runner, "allocate_recovery_roles", lambda *args: roles)
+    monkeypatch.setattr(runner, "build_lightweight_model", lambda *args: Model())
+    monkeypatch.setattr(runner, "_diagnosis", lambda *args: {})
+    monkeypatch.setattr(runner, "save_result", lambda *args: None)
+    criteria = dict(minimum_macro_f1=.8, minimum_malicious_recall=.8,
+                    maximum_false_positive_rate=.10, maximum_ece=.10, maximum_model_bytes=1024,
+                    maximum_single_record_latency_p95_ms=5.0)
+    recovery = dict(gate=criteria, source_model="decision_tree", actions=["no_adaptation"],
+                    maximum_review_rows=8, validation_rows=8, shadow_validation_rows=8,
+                    final_audit_rows=8, label_budgets=[], shadow_policy="nominated")
+    result = runner.run(dict(output_dir=str(tmp_path), artifact_dir=str(tmp_path),
+                             metadata_path=str(metadata), recovery=recovery,
+                             domain_shift_validation={}), "source", "target", 0)
+    assert result["safe_resumption"]["selected_policy"]["decision"] == "SAFE_TO_RESUME"
+    assert events.count("benchmark selection") == 1
+    assert events.index("benchmark selection") < events.index("select")
+    assert [event for event in events[events.index("open audit"):] if event == "select"] == []

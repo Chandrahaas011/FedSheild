@@ -94,10 +94,17 @@ class DemoService:
         figures = sorted(p.name for p in (self.root / "results/figures").glob("research_figure*.png"))
         table = self.root / "results/tables/research_shadow_resumption_confirmation.csv"
         recovery = list(csv.DictReader(io.StringIO(table.read_text()))) if table.exists() else []
+        policy_table = self.root / "results/shadow_policy/summary.csv"
+        policies = [
+            row for row in csv.DictReader(io.StringIO(policy_table.read_text(encoding="utf-8")))
+            if row["source"] == "both"
+        ] if policy_table.exists() else []
+        paired = self.root / "results/revision/paired.csv"
+        decisions = list(csv.DictReader(io.StringIO(paired.read_text(encoding="utf-8")))) if paired.exists() else []
         resumptions = [r for r in recovery if r["shadow_decision"] == "SAFE_TO_RESUME"]
         return dict(title=TITLE, experimentCount=len(records), figureCount=len(figures),
                     tableCount=len(list((self.root / "results/tables").glob("research_*.csv"))),
-                    figures=figures, recovery=recovery,
+                    figures=figures, recovery=recovery, shadowPolicies=policies, decisions=decisions,
                     recoverySummary=dict(runs=len(recovery), resumed=len(resumptions),
                         unsafe=sum(int(r["shadow_unsafe_resumption"]) for r in recovery)),
                     experiments=[dict(id=r["experiment_id"], status=r.get("status", "unknown"),
@@ -138,7 +145,7 @@ class DemoService:
     def infer(self, bundle, frame: pd.DataFrame, origin: str):
         model = bundle["model"]
         window = model.shift_sentinel.window_size
-        X = validate_frame(frame[bundle["features"]], bundle["features"], window)
+        X = validate_frame(frame, bundle["features"], window)
         windows = []
         counts = dict.fromkeys(STATES, 0)
         rows = []
@@ -176,12 +183,11 @@ class DemoService:
                 if len(header) != len(set(header)):
                     raise ValueError("Duplicate CSV headers are not allowed")
                 frame = pd.read_csv(io.StringIO(text), nrows=MAX_ROWS + 1)
-                validate_frame(frame, bundle["features"], bundle["model"].shift_sentinel.window_size)
                 return self.infer(bundle, frame, "Uploaded raw-feature CSV")
             scenario = payload.get("scenario", "source")
             offset = int(payload.get("offset", 0))
             frame = self.replay_frame(bundle, scenario, offset)
-            return self.infer(bundle, frame, f"{scenario} replay · window {offset + 1}")
+            return self.infer(bundle, frame[bundle["features"]], f"{scenario} replay · window {offset + 1}")
 
 
 def make_handler(service: DemoService):
@@ -226,7 +232,9 @@ def make_handler(service: DemoService):
                         raise ValueError("Invalid figure name")
                     path = service.root / "results/figures" / name
                 else:
-                    dist = service.root / "ui/dist"
+                    dist = service.root / ".build/demo-ui"
+                    if not (dist / "index.html").is_file():
+                        dist = service.root / "ui/dist"
                     path = (dist / route.lstrip("/")).resolve()
                     if not path.is_relative_to(dist.resolve()):
                         raise ValueError("Invalid path")

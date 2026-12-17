@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
+
 import numpy as np
 import pandas as pd
 from sklearn.model_selection import train_test_split
@@ -171,9 +173,9 @@ def uncertainty_aware_gate_passes(
     return bool(passed), float(upper_fpr)
 
 
-def choose_resumption_action(actions: list[dict]) -> dict | None:
+def choose_resumption_action(actions: list[dict], *, pass_key: str = "gate_passed") -> dict | None:
     """Select only from validation-passing actions, never using final-audit metrics."""
-    eligible = [action for action in actions if action["gate_passed"]]
+    eligible = [action for action in actions if action[pass_key]]
     if not eligible:
         return None
     return min(
@@ -185,3 +187,10 @@ def choose_resumption_action(actions: list[dict]) -> dict | None:
             action["action"],
         ),
     )
+
+
+def confirm_resumption_action(
+    nominee: dict | None, passes_shadow: Callable[[dict], bool]
+) -> dict | None:
+    """Confirm one validation nominee. A shadow veto ends selection for this run."""
+    return nominee if nominee is not None and passes_shadow(nominee) else None

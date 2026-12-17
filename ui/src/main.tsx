@@ -4,3 +4,4 @@ import App from './App'
 import './styles.css'
 import './themes.css'
 ReactDOM.createRoot(document.getElementById('root')!).render(<React.StrictMode><App /></React.StrictMode>)
+import './console.css'

@@ -1,0 +1,42 @@
+project: netflow_v2_shadow_policy_comparison
+dataset_version: NetFlow-v2-label-blind-v1
+processed_dir: data/processed/netflow_v2_label_blind
+metadata_path: data/processed/netflow_v2_label_blind/metadata.json
+output_dir: results/ranking/runs
+artifact_dir: results/ranking/artifacts
+experiment_prefix: rankstudy
+protocol_name: paired_shadow_policy_comparison
+seeds: [3000, 3001, 3002, 3003, 3004, 3005, 3006, 3007, 3008, 3009, 3010, 3011, 3012, 3013, 3014, 3015, 3016, 3017, 3018, 3019, 3020, 3021, 3022, 3023, 3024, 3025, 3026, 3027, 3028, 3029]
+maximum_train_rows: 140000
+maximum_validation_rows: 60000
+maximum_target_test_rows: 200000
+feature_transform: signed_log1p
+
+recovery:
+  source_model: decision_tree
+  actions: [no_adaptation, recalibration, compact_retraining]
+  label_budgets: [100, 500, 2000]
+  maximum_review_rows: 2000
+  validation_rows: 5000
+  shadow_validation_rows: 5000
+  final_audit_rows: 20000
+  diagnosis_windows: 12
+  diagnosis_top_features: 10
+  gate_mode: wilson_fpr_upper_95
+  shadow_policy: nominated
+  compare_pooled_validation: true
+  gate:
+    minimum_macro_f1: 0.80
+    minimum_malicious_recall: 0.80
+    maximum_false_positive_rate: 0.10
+    maximum_ece: 0.10
+    maximum_model_bytes: 1048576
+    maximum_single_record_latency_p95_ms: 5.0
+
+domain_shift_validation:
+  window_size: 512
+  quantile_bins: 10
+  calibration_alpha: 0.05
+  maximum_reference_rows: 100000
+  maximum_ks_reference_rows: 4096
+  minimum_calibration_windows: 10

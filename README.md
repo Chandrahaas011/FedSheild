@@ -1,7 +1,78 @@
-# Know When to Resume: Validation-Gated, Resource-Bounded Recovery for Lightweight IoT Intrusion Detection
+# FedShield | Intrusion detector recovery under domain shift
 
+FedShield is an offline workbench for studying when an intrusion detector can resume classification after traffic changes. It compares seven candidate models across NF-UNSW-NB15-v2 and NF-ToN-IoT-v2 in both directions. A React dashboard shows the validation decision and a separate audit.
+
+## Results
+
+Across 60 splits, removing the Wilson margin from pooled validation raised approvals from 58 to 60 for all three rankings. The resulting audit failures depended on the ranking.
+
+| Preference | Passed | Failed | Withheld |
+| --- | ---: | ---: | ---: |
+| Fewest training labels | 52 | 8 | 0 |
+| Highest validation macro-F1 | 58 | 2 | 0 |
+| Most training labels | 60 | 0 | 0 |
+
+Seven of the eight failures in the first row followed a model switch on an already approved split. The fixed 2,000-label tree also passed all 60 audits. The splits reuse two testbeds, so these counts cannot establish reliability on a new network.
+
+[Study protocol](results/ranking/protocol.md) · [Results by policy](results/ranking/summary.csv) · [Paired decisions](results/ranking/decisions.csv) · [Model switches](results/ranking/substitutions.csv)
+
+## Quick start
+
+Run these commands from the repository root in PowerShell with Python 3.10. The saved metrics support replay without downloading datasets or loading model binaries.
+
+~~~powershell
+py -3.10 -m venv .venv
+$py = '.\.venv\Scripts\python.exe'
+& $py -m pip install -r requirements-demo.txt
+& $py -m experiments.rank_sensitivity
+& $py -m experiments.rank_history
+& $py -m experiments.paired_burden
+& $py -m experiments.check_rank_counts
+& $py -m pytest -q tests/test_rank_sensitivity.py tests/test_margin.py
+~~~
+
+## Run the dashboard
+
+Use Node.js 22.12 or newer. The guided training and CSV inference features require local data and model artifacts. See [Data](#data) and [Reproduce the study](#reproduce-the-study) below. Only load trusted models you have trained yourself.
+
+~~~powershell
+npm.cmd --prefix ui ci
+npm.cmd --prefix ui test
+npm.cmd --prefix ui run build
+.\.venv\Scripts\python.exe -m src.demo.server
+~~~
+
+Open [the local console](http://127.0.0.1:8765/) in Chrome. For a concrete comparison select Replication, UNSW to ToN and seed 2012. Switch between Wilson and Point. Watch Confirm one lose its approval and compare the budget selected by Pooled. Select Open guided session to train and audit a separate example.
+
+## Earlier project and setup notes
 Leakage-aware, resource-controlled research on lightweight intrusion detection with
 explicit uncertainty handling under campaign and unseen-attack shift.
+
+## Reproduce the paired shadow-policy study
+
+The audit compares selection alone, screening all candidates on shadow validation,
+and confirming one nominee. All three policies share fitted models and role splits.
+The runner measures resources on selection validation and predicts on final audit
+after fixing the decisions. The historical default for configurations with a
+shadow partition remains `screen_all`; the new configurations set `shadow_policy: nominated`.
+
+From the repository root with the local label-blind NetFlow-v2 data prepared:
+
+```powershell
+$env:OMP_NUM_THREADS = '4'
+$env:OPENBLAS_NUM_THREADS = '4'
+.\.venv\Scripts\python.exe -m experiments.run_safe_resumption_grid --config configs/shadow_policy_clean.yaml
+.\.venv\Scripts\python.exe -m experiments.run_safe_resumption_grid --config configs/shadow_policy_noisy.yaml
+.\.venv\Scripts\python.exe -m experiments.summarize_shadow_policy
+.\.venv\Scripts\python.exe -m experiments.verify_shadow_evidence
+```
+
+The grids reuse completed per-seed records. To reproduce into a fresh location,
+copy each configuration and change its `output_dir` and `artifact_dir` before
+running it. The summary script reads the delivered cohort results under
+`results/shadow_policy/`. The verification script also reads the saved original
+baseline and compatibility reruns. See [the frozen protocol](results/shadow_policy/frozen_protocol.md)
+and [paired results](results/shadow_policy/summary.csv).
 
 ## Local React + Tailwind demonstration
 
@@ -9,23 +80,25 @@ explicit uncertainty handling under campaign and unseen-attack shift.
 The frontend is isolated in `ui/`: actual saved-model replay, raw-feature CSV
 inference, domain diagnostics, read-only recovery evidence, and an experiment/figure
 library. It does not capture or block traffic or activate deployed recovered models.
-The supplied bioluminescent fluid background uses the teal/ink palette. A persistent
-topbar light/dark control smoothly transitions the interface and fluid colors.
-Reduced motion and WebGL initialization failures use a static fallback. Run
-`npm test` inside `ui/` for theme-helper checks.
-Light mode is the default unless you explicitly save a dark preference. Select
-**Motion: on** in the topbar to enable the fluid even when reduced motion is
-requested; System respects that accessibility setting, while Off stops animation.
-The home page separately links to a presenter-paced start-to-finish demonstration
+The home page lets you compare paired policy decisions by study, direction, admission rule and seed. Select a cell to see the chosen budget and audit rate. The theme switch persists locally. The home page also links to a presenter-paced start-to-finish demonstration
 that trains candidates in memory, validates them, locks a decision, then reveals
-untouched audit. It does not overwrite saved results or source artifacts. Local
-compute checks took about 3.6 seconds per direction; allow 8–12 minutes to explain.
+untouched audit. It does not overwrite saved results or source artifacts.
 
-Build with `npm ci` and `npm run build` inside `ui/`. From the repository root,
+Build with `npm run build` inside `ui/`. From the repository root,
 run `.\.venv\Scripts\python.exe -m src.demo.server` and open http://127.0.0.1:8765.
+The build writes to `.build/demo-ui`. The recovery walkthrough nominates one
+candidate and shows shadow results only for that candidate. The recovery evidence
+page reads the paired policy summary when it is available.
 Existing local datasets/artifacts are required; a fresh Git clone does not include
 them. The saved demo guards remain historical 512-flow artifacts, not the later
 256-flow sensitivity protocol. No console output modifies the research ledger.
+
+With the built app available, run `.\.venv\Scripts\python.exe -m experiments.check_demo_http`
+to verify the actual replay, CSV inference, and recovery API in both directions.
+For a screen-independent UI check, run
+`.\.venv\Scripts\python.exe -m experiments.review_console` from the project root.
+It uses the installed Google Chrome and the final evidence, with a separate test
+profile under `tmp/`. Set `FEDSHIELD_CHROME` if Chrome is installed elsewhere.
 
 
 The repository contains two related systems:
@@ -33,7 +106,7 @@ The repository contains two related systems:
 1. the primary classical-ML research pipeline for shift-aware IoT intrusion detection; and
 2. the preserved legacy FedShield federated-learning simulator, retained for provenance.
 
-## Main finding
+## Earlier benchmark results
 
 Corrected CICIDS2017 models reach approximately 0.995 random-test macro-F1, but the best
 Monday--Wednesday to Friday compound-shift result is 0.7759. Held-out-family recall
@@ -131,7 +204,7 @@ src/                     Data, model, evaluation, feature, and preserved FL code
 tests/                   Reproducibility and correctness checks
 ```
 
-## Environment
+## Full environment including the legacy PyTorch simulator
 
 Tested locally with Python 3.10 on CPU-only Windows. No paid API, cloud service, or new
 hardware is required.
@@ -247,4 +320,4 @@ Run quality gates:
 
 The codebase separates feature extraction, data preparation, lightweight model training,
 calibration, drift detection, and interactive demonstration into distinct, modular components.
-All reported baseline metrics and tables can be reproduced deterministically via the experiments runner.
+Use the recorded seeds and configurations to reproduce comparisons. Timing and memory measurements vary by machine.
